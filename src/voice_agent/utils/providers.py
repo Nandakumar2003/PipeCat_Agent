@@ -21,6 +21,7 @@ class AudioProviderSpec:
     class_name: str
     env_keys: tuple[str, ...]
     include_language: bool = True
+    supports_buffer_settings: bool = False
 
 
 def parse_provider_spec(spec: str, default_model: str = "") -> tuple[str, str]:

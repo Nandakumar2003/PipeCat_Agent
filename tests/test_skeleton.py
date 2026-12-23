@@ -6,21 +6,36 @@ from importlib.metadata import version as package_version
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessageChunk
+from langchain_core.runnables import RunnableLambda
 from langchain_litellm import ChatLiteLLM
 from langgraph.graph.state import CompiledStateGraph
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-from pipecat.frames.frames import ErrorFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.observers.service_metrics_observer import ServiceMetricsObserver
+from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.processors.frameworks.langchain import LangchainProcessor
 from pipecat.services.sarvam.stt import SarvamSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
+from pipecat.services.tts_service import TextAggregationMode
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy, VADUserTurnStartStrategy
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pydantic import ValidationError
 
-from voice_agent.agents import build_agent_processor, build_single_agent
+from voice_agent.agents import (
+    StreamingLangchainProcessor,
+    build_agent_processor,
+    build_single_agent,
+)
 from voice_agent.config import AgentSettings
+from voice_agent.core.observability import build_default_observers
 from voice_agent.core.pipeline import create_voice_agent
 from voice_agent.core.turns import build_turn_strategies
 from voice_agent.prompts import DEFAULT_SYSTEM_PROMPT, get_system_prompt
@@ -35,7 +50,7 @@ from voice_agent.providers import (
 )
 from voice_agent.tools import ToolRegistry
 from voice_agent.transports.factory import TELEPHONY_TRANSPORTS, build_transport_params
-from voice_agent.utils import graph_to_streaming_runnable
+from voice_agent.utils import ClauseTextAggregator, graph_to_streaming_runnable
 
 
 def _make_settings(**overrides) -> AgentSettings:
@@ -345,3 +360,188 @@ async def test_pipeline_error_handler_distinguishes_recoverable_and_unusable(mon
     if bundle.worker._event_tasks:
         await asyncio.gather(*(t for _, t in list(bundle.worker._event_tasks)))
     assert end_reasons == ["unusable processor: invalid api key"]
+
+
+def test_session_id_isolates_langchain_processor_participants():
+    settings = _make_settings(llm_api_key="test-key")
+    bundle_a = create_voice_agent(transport=_DummyTransport(), settings=settings)
+    bundle_b = create_voice_agent(transport=_DummyTransport(), settings=settings)
+    assert isinstance(bundle_a.llm, StreamingLangchainProcessor)
+    assert isinstance(bundle_b.llm, StreamingLangchainProcessor)
+    assert bundle_a.session_id != bundle_b.session_id
+    assert bundle_a.llm._participant_id == bundle_a.session_id
+    assert bundle_b.llm._participant_id == bundle_b.session_id
+
+    explicit = create_voice_agent(
+        transport=_DummyTransport(),
+        settings=settings,
+        session_id="call-123",
+    )
+    assert explicit.session_id == "call-123"
+    assert explicit.llm._participant_id == "call-123"
+
+
+@pytest.mark.asyncio
+async def test_streaming_langchain_processor_emits_llm_text_frame_and_ttfb(monkeypatch):
+    async def _normal_stream(_payload, config=None):
+        yield AIMessageChunk(content="")
+        yield AIMessageChunk(content="Hello ")
+        yield AIMessageChunk(content="world!")
+
+    proc = StreamingLangchainProcessor(chain=RunnableLambda(_normal_stream))
+    assert proc.can_generate_metrics() is True
+
+    pushed = []
+    events: list[str] = []
+
+    async def _fake_push(frame, direction=None):
+        pushed.append(frame)
+
+    async def _fake_start(*, start_time=None):
+        events.append("start")
+
+    async def _fake_stop(*, end_time=None):
+        events.append("stop")
+
+    async def _fake_cancel():
+        events.append("cancel")
+
+    monkeypatch.setattr(proc, "push_frame", _fake_push)
+    monkeypatch.setattr(proc, "start_ttfb_metrics", _fake_start)
+    monkeypatch.setattr(proc, "stop_ttfb_metrics", _fake_stop)
+    monkeypatch.setattr(proc, "cancel_ttfb_metrics", _fake_cancel)
+
+    await proc._ainvoke("hi")
+    assert isinstance(pushed[0], LLMFullResponseStartFrame)
+    assert [f.text for f in pushed if isinstance(f, LLMTextFrame)] == ["Hello ", "world!"]
+    assert isinstance(pushed[-1], LLMFullResponseEndFrame)
+    assert events == ["start", "stop"]
+
+    # Cancellation during streaming cancels TTFB metrics and omits trailing end frame
+    async def _cancelled_stream(_payload, config=None):
+        raise asyncio.CancelledError()
+        yield  # pragma: no cover
+
+    cancel_proc = StreamingLangchainProcessor(chain=RunnableLambda(_cancelled_stream))
+    cancel_pushed = []
+    cancel_events: list[str] = []
+
+    async def _fake_cancel_push(frame, direction=None):
+        cancel_pushed.append(frame)
+
+    async def _c_start(*, start_time=None):
+        cancel_events.append("start")
+
+    async def _c_stop(*, end_time=None):
+        cancel_events.append("stop")
+
+    async def _c_cancel():
+        cancel_events.append("cancel")
+
+    monkeypatch.setattr(cancel_proc, "push_frame", _fake_cancel_push)
+    monkeypatch.setattr(cancel_proc, "start_ttfb_metrics", _c_start)
+    monkeypatch.setattr(cancel_proc, "stop_ttfb_metrics", _c_stop)
+    monkeypatch.setattr(cancel_proc, "cancel_ttfb_metrics", _c_cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_proc._ainvoke("interrupt me")
+    assert cancel_events == ["start", "cancel"]
+    assert not any(isinstance(f, LLMFullResponseEndFrame) for f in cancel_pushed)
+
+
+@pytest.mark.asyncio
+async def test_clause_text_aggregator_splits_flushes_and_resets():
+    agg = ClauseTextAggregator(min_chars=15)
+    chunks = [
+        item.text
+        async for item in agg.aggregate("Okay, let me check that order for you, right now. ")
+    ]
+    assert chunks == ["Okay, let me check that order for you,", "right now."]
+
+    # Decimals must not split early; flush returns remaining tail
+    decimal_chunks = [item.text async for item in agg.aggregate("Version 3.14 is live")]
+    assert decimal_chunks == []
+    flushed = await agg.flush()
+    assert flushed is not None
+    assert flushed.text == "Version 3.14 is live"
+    assert await agg.flush() is None
+
+    # Interruption clears buffered text
+    _ = [item.text async for item in agg.aggregate("Pending words")]
+    await agg.handle_interruption()
+    assert agg.text.text == ""
+    assert await agg.flush() is None
+
+    # Reset also clears buffered text and Devanagari danda splits sentences
+    danda_chunks = [item.text async for item in agg.aggregate("नमस्ते। कैसे हैं")]
+    assert danda_chunks == ["नमस्ते।"]
+    await agg.reset()
+    assert agg.text.text == ""
+
+
+def test_tts_aggregation_mode_and_sarvam_buffer_settings():
+    sentence_tts = create_tts_service(
+        _make_settings(
+            tts_provider="sarvam/bulbul:v4-flash",
+            tts_api_key="sarvam-test-key",
+            tts_aggregation_mode="sentence",
+        )
+    )
+    assert sentence_tts._text_aggregation_mode == TextAggregationMode.SENTENCE
+
+    clause_tts = create_tts_service(
+        _make_settings(
+            tts_provider="sarvam/bulbul:v4-flash",
+            tts_language="en-IN",
+            tts_api_key="sarvam-test-key",
+            tts_aggregation_mode="clause",
+            tts_clause_min_chars=18,
+            tts_min_buffer_size=30,
+            tts_max_chunk_length=120,
+        )
+    )
+    assert isinstance(clause_tts._text_aggregator, ClauseTextAggregator)
+    assert clause_tts._settings.min_buffer_size == 30
+    assert clause_tts._settings.max_chunk_length == 120
+
+    token_tts = create_tts_service(
+        _make_settings(
+            tts_provider="sarvam/bulbul:v4-flash",
+            tts_api_key="sarvam-test-key",
+            tts_aggregation_mode="token",
+        )
+    )
+    assert token_tts._text_aggregation_mode == TextAggregationMode.TOKEN
+
+
+def test_default_observers_wire_user_bot_latency_and_respect_override():
+    default_settings = _make_settings(llm_api_key="test-key")
+    default_observers = build_default_observers(default_settings)
+    assert any(isinstance(o, UserBotLatencyObserver) for o in default_observers)
+    assert not any(isinstance(o, ServiceMetricsObserver) for o in default_observers)
+
+    bundle = create_voice_agent(transport=_DummyTransport(), settings=default_settings)
+    assert any(isinstance(o, UserBotLatencyObserver) for o in bundle.worker._observer._observers)
+
+    verbose_settings = _make_settings(
+        llm_api_key="test-key",
+        enable_service_metrics_logging=True,
+    )
+    verbose_observers = build_default_observers(verbose_settings)
+    assert any(isinstance(o, UserBotLatencyObserver) for o in verbose_observers)
+    assert any(isinstance(o, ServiceMetricsObserver) for o in verbose_observers)
+
+    class _CustomObserver(BaseObserver):
+        async def on_push_frame(self, data: FramePushed):
+            pass
+
+    custom = _CustomObserver()
+    override_bundle = create_voice_agent(
+        transport=_DummyTransport(),
+        settings=default_settings,
+        observers=[custom],
+    )
+    assert custom in override_bundle.worker._observer._observers
+    assert not any(
+        isinstance(o, UserBotLatencyObserver) for o in override_bundle.worker._observer._observers
+    )

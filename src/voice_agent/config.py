@@ -74,11 +74,19 @@ class AgentSettings(BaseSettings):
     user_idle_reengage_limit: int = Field(default=2, ge=0)
     pipeline_idle_timeout_secs: float | None = Field(default=300.0, ge=10.0)
 
+    # TTS aggregation & streaming chunk controls
+    tts_aggregation_mode: Literal["sentence", "clause", "token"] = "sentence"
+    tts_clause_min_chars: int = Field(default=20, ge=1)
+    tts_min_buffer_size: int | None = Field(default=None, ge=1)
+    tts_max_chunk_length: int | None = Field(default=None, ge=1)
+
     # Observability & RTVI
     enable_metrics: bool = True
     enable_usage_metrics: bool = True
     enable_rtvi: bool = True
     enable_turn_tracking: bool = True
+    enable_latency_logging: bool = True
+    enable_service_metrics_logging: bool = False
 
     @field_validator("stt_provider", "tts_provider", "llm_model")
     @classmethod
